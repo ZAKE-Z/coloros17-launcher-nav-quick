@@ -6,6 +6,10 @@ import java.util.Objects;
 
 public final class GroupSelector {
     public static <T> List<T> select(List<T> apps, List<String> names, String selected, int columns) {
+        return select(apps, names, selected, columns, Prefs.DEFAULT_GROUP_COUNT);
+    }
+
+    public static <T> List<T> select(List<T> apps, List<String> names, String selected, int columns, int groupCount) {
         if (apps == null || names == null || apps.size() != names.size() || selected == null || columns <= 0) return null;
         List<String> keys = new ArrayList<>();
         List<Integer> counts = new ArrayList<>();
@@ -17,8 +21,9 @@ public final class GroupSelector {
         }
         int center = keys.indexOf(selected);
         if (center < 0) return null;
-        int left = Math.max(0, center - 1), right = Math.min(keys.size() - 1, center + 1);
-        // Show only the current group and its nearest nonempty neighbor on each side.
+        int radius = (Prefs.sanitizeGroupCount(groupCount) - 1) / 2;
+        int left = Math.max(0, center - radius), right = Math.min(keys.size() - 1, center + radius);
+        // Show the current group and up to `radius` nearest nonempty neighbors on each side.
         List<T> result = new ArrayList<>();
         for (int i = 0; i < apps.size(); i++) {
             int index = keys.indexOf(names.get(i));
@@ -26,5 +31,6 @@ public final class GroupSelector {
         }
         return result;
     }
+
     private GroupSelector() {}
 }

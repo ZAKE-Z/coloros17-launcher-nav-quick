@@ -1,21 +1,65 @@
 package org.oppo.drawergroups;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import android.content.Context;
+import android.database.Cursor;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.net.Uri;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public final class Entry implements IXposedHookLoadPackage {
+    private static final String SETTINGS_URI_STR = "content://" + Prefs.PROVIDER_AUTHORITY + "/prefs";
+
+    private volatile XSharedPreferences xPrefs;
+    private volatile int cachedSpacingPx = Prefs.DEFAULT_SPACING_PX;
+    private volatile int cachedGroupCount = Prefs.DEFAULT_GROUP_COUNT;
+    private volatile int lastAppliedSpacingPx = -1;
+    private volatile long lastProviderQueryMs = 0L;
+    private volatile WeakReference<Object> touchSearchViewRef = new WeakReference<>(null);
+
+    private void refreshSettings(Context ctx) {
+        try {
+            if (xPrefs == null) {
+                xPrefs = new XSharedPreferences(Prefs.MODULE_PACKAGE, Prefs.PREFS_NAME);
+            }
+            if (xPrefs.getFile().canRead()) {
+                if (xPrefs.hasFileChanged()) {
+                    xPrefs.reload();
+                }
+                cachedSpacingPx = Prefs.sanitizeSpacingPx(xPrefs.getInt(Prefs.KEY_SPACING_PX, Prefs.DEFAULT_SPACING_PX));
+                cachedGroupCount = Prefs.sanitizeGroupCount(xPrefs.getInt(Prefs.KEY_GROUP_COUNT, Prefs.DEFAULT_GROUP_COUNT));
+                return;
+            }
+        } catch (Throwable ignored) {}
+
+        if (ctx == null) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastProviderQueryMs < 1000L) return;
+        lastProviderQueryMs = now;
+        try (Cursor c = ctx.getContentResolver().query(Uri.parse(SETTINGS_URI_STR), null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int sIdx = c.getColumnIndex(Prefs.KEY_SPACING_PX);
+                int gIdx = c.getColumnIndex(Prefs.KEY_GROUP_COUNT);
+                if (sIdx >= 0) cachedSpacingPx = Prefs.sanitizeSpacingPx(c.getInt(sIdx));
+                if (gIdx >= 0) cachedGroupCount = Prefs.sanitizeGroupCount(c.getInt(gIdx));
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
         if (!"com.android.launcher".equals(p.packageName) || !"com.android.launcher".equals(p.processName)) return;
         try {
@@ -31,10 +75,10 @@ public final class Entry implements IXposedHookLoadPackage {
             Method margin = data.getDeclaredMethod("getLayoutBeyondMargin");
             Class<?> iconClass = p.classLoader.loadClass("com.android.launcher3.allapps.cluster.OplusClusterIconLayout");
             Class<?> layoutClass = p.classLoader.loadClass("com.android.launcher3.allapps.cluster.OplusClusterLayout");
-            Field iconField = field(layoutClass, "mIconLayout"), labelField = field(layoutClass, "mTvSection");
+            Field labelField = field(layoutClass, "mTvSection");
             final List<RowPlan.Row>[] active = new List[]{null};
-            final String[] currentSection={null};
-            final float[] lastHeight={-1f};
+            final String[] currentSection = {null};
+            final float[] lastHeight = {-1f};
             XposedHelpers.findAndHookMethod(data, "refreshOffsetY", new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam h) {
                     try { float v=heightField.getFloat(null); if(v>0 && Math.abs(v-lastHeight[0])>0.5f) { lastHeight[0]=v*0.78f; heightField.setFloat(null,lastHeight[0]); } } catch(Throwable ignored) {}
@@ -106,6 +150,18 @@ public final class Entry implements IXposedHookLoadPackage {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     ArrayList<Object> old = null;
                     try {
+                        Context ctx = null;
+                        try {
+                            Object layout = field(data, "mLayout").get(null);
+                            if (layout instanceof View) ctx = ((View) layout).getContext();
+                        } catch (Throwable ignored) {}
+                        refreshSettings(ctx);
+                        Object touchView = touchSearchViewRef.get();
+                        if (touchView != null && lastAppliedSpacingPx != cachedSpacingPx) {
+                            try {
+                                touchView.getClass().getMethod("setItemSpacing", int.class).invoke(touchView, cachedSpacingPx);
+                            } catch (Throwable ignored) {}
+                        }
                         @SuppressWarnings("unchecked") List<Object> source = (List<Object>) apps.get(null);
                         @SuppressWarnings("unchecked") ArrayList<Object> output = (ArrayList<Object>) target.get(null);
                         int cols = columns.getInt(null);
@@ -116,7 +172,7 @@ public final class Entry implements IXposedHookLoadPackage {
                             if (element == null || !item.isInstance(element)) return;
                             names.add((String) section.get(element));
                         }
-                        List<Object> result = GroupSelector.select(snapshot, names, (String) param.args[0], cols);
+                        List<Object> result = GroupSelector.select(snapshot, names, (String) param.args[0], cols, cachedGroupCount);
                         if (result == null || result.isEmpty()) return;
                         List<String> selectedNames=new ArrayList<>();
                         for(Object o:result) selectedNames.add((String)section.get(o));
@@ -133,30 +189,34 @@ public final class Entry implements IXposedHookLoadPackage {
                 }
             });
             XposedBridge.log("OPPO Drawer Groups: hook installed");
-            
-            // Hook COUITouchSearchView 调整右侧字母栏间距
-            // 仅在启用间距修改的构建变体中执行（原厂间距变体跳过）
+
             try {
-                if (!BuildConfig.ENABLE_SPACING_HOOK) return;
                 Class<?> touchSearchClass = p.classLoader.loadClass("com.coui.appcompat.touchsearchview.COUITouchSearchView");
                 XposedHelpers.findAndHookMethod(touchSearchClass, "setItemSpacing", int.class, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            // 间距由构建配置决定（原厂为 4px）
-                            int targetSpacing = BuildConfig.SPACING_PX;
+                            touchSearchViewRef = new WeakReference<>(param.thisObject);
+                            Context ctx = param.thisObject instanceof View ? ((View) param.thisObject).getContext() : null;
+                            refreshSettings(ctx);
+                            int targetSpacing = cachedSpacingPx;
+                            lastAppliedSpacingPx = targetSpacing;
                             param.args[0] = targetSpacing;
                         } catch (Throwable t) {
                             XposedBridge.log("OPPO Drawer spacing hook error: " + t);
                         }
                     }
                 });
-                
+
                 XposedHelpers.findAndHookMethod(touchSearchClass, "onAttachedToWindow", new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
-                            int targetSpacing = BuildConfig.SPACING_PX;
+                            touchSearchViewRef = new WeakReference<>(param.thisObject);
+                            Context ctx = param.thisObject instanceof View ? ((View) param.thisObject).getContext() : null;
+                            refreshSettings(ctx);
+                            int targetSpacing = cachedSpacingPx;
+                            lastAppliedSpacingPx = targetSpacing;
                             Method setSpacing = touchSearchClass.getMethod("setItemSpacing", int.class);
                             setSpacing.invoke(param.thisObject, targetSpacing);
                         } catch (Throwable t) {
@@ -170,6 +230,7 @@ public final class Entry implements IXposedHookLoadPackage {
             }
         } catch (Throwable e) { XposedBridge.log("OPPO Drawer Groups: unsupported launcher: " + e); }
     }
+
     private static Field field(Class<?> cls, String name) throws Exception {
         Field f = cls.getDeclaredField(name); f.setAccessible(true); return f;
     }

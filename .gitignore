@@ -1,5 +1,8 @@
 # 构建产物 / Build outputs
-build/
+build/*
+!build/out/
+build/out/*
+!build/out/*.apk
 
 # 本地签名密钥 / Local signing key
 *.p12

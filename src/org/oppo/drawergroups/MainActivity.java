@@ -181,15 +181,28 @@ public class MainActivity extends Activity {
         statusText.setLineSpacing(dp(3), 1f);
         infoCard.addView(statusText);
 
+        Button saveRestartBtn = new Button(this);
+        saveRestartBtn.setText("保存设置并重启桌面");
+        saveRestartBtn.setAllCaps(false);
+        saveRestartBtn.setTextColor(Color.WHITE);
+        saveRestartBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        saveRestartBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveRestartBtn.setBackground(roundedBg(accent, dp(10)));
+        LinearLayout.LayoutParams saveRestartLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        saveRestartLp.topMargin = dp(14);
+        saveRestartBtn.setOnClickListener(v -> saveAndRestartLauncher(saveRestartBtn));
+        infoCard.addView(saveRestartBtn, saveRestartLp);
+
         Button resetBtn = new Button(this);
         resetBtn.setText("恢复默认设置（8px / 3 个）");
         resetBtn.setAllCaps(false);
-        resetBtn.setTextColor(Color.WHITE);
+        resetBtn.setTextColor(textPrimary);
         resetBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        resetBtn.setBackground(roundedBg(accent, dp(10)));
+        resetBtn.setBackground(roundedBg(chipBg, dp(10)));
         LinearLayout.LayoutParams resetLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        resetLp.topMargin = dp(14);
+        resetLp.topMargin = dp(10);
         resetBtn.setOnClickListener(v -> {
             applySpacing(Prefs.DEFAULT_SPACING_PX, true);
             applyGroupCount(Prefs.DEFAULT_GROUP_COUNT, true);
@@ -247,6 +260,42 @@ public class MainActivity extends Activity {
         if (save) {
             prefs.edit().putInt(Prefs.KEY_GROUP_COUNT, valid).apply();
         }
+    }
+
+    private int getSelectedGroupCount() {
+        int checkedId = groupCountRadio.getCheckedRadioButtonId();
+        if (checkedId == 1001) return 1;
+        if (checkedId == 1005) return 5;
+        return Prefs.DEFAULT_GROUP_COUNT;
+    }
+
+    private void saveAndRestartLauncher(Button btn) {
+        int spacing = Prefs.sanitizeSpacingPx(spacingSeekBar.getProgress());
+        int groupCount = getSelectedGroupCount();
+        prefs.edit()
+                .putInt(Prefs.KEY_SPACING_PX, spacing)
+                .putInt(Prefs.KEY_GROUP_COUNT, groupCount)
+                .commit();
+
+        btn.setEnabled(false);
+        btn.setText("正在重启系统桌面...");
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                Process p = new ProcessBuilder("su", "-c", "am force-stop com.android.launcher").start();
+                ok = p.waitFor() == 0;
+            } catch (Throwable ignored) {}
+            final boolean success = ok;
+            runOnUiThread(() -> {
+                btn.setEnabled(true);
+                btn.setText("保存设置并重启桌面");
+                if (success) {
+                    Toast.makeText(this, "设置已保存，系统桌面已重启", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "设置已保存；重启桌面需要 Root 权限（请在 KernelSU 中授权或手动重启）", Toast.LENGTH_LONG).show();
+                }
+            });
+        }).start();
     }
 
     private RadioButton makeRadio(String text, int id, int textColor) {
